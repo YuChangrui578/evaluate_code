@@ -1,0 +1,253 @@
+# ============================================================================
+# Evaluate Task - 代码评估任务配置
+# ============================================================================
+
+evaluate_code_task:
+  description: |
+    ## 任务目标
+    对传入的结构化 Kernel 代码载体进行全自动评估：
+    写入 → 编译 → 单元测试 → 性能 Benchmark。
+    编译或测试失败时自主修复（每阶段最多 3 次），成功后返回性能数据。
+
+    ## 代码载体结构
+    本次任务的代码已通过上下文传入，包含以下部分：
+    | 上下文 Key        | 说明                      | 对应文件名 Key         | 默认文件名        |
+    |-----------------|---------------------------|----------------------|-----------------|
+    | source_code     | 核心 Kernel 实现代码（必有）  | source_filename      | kernel.py       |
+    | extension_code  | 扩展绑定代码（可选）          | extension_filename   | extension.py    |
+    | setup_code      | 构建脚本内容（可选）          | setup_filename       | setup.py        |
+    | ut_code         | 单元测试代码（可选）          | ut_filename          | test_kernel.py  |
+    | remote_folder   | 工作目录（必有）             | —                    | —               |
+
+    ## 执行流程
+
+    ### 第一步：确认载体 & 探测环境
+    1. 使用 `get_payload_summary` 查看各代码部分是否已加载及文件名
+    2. 使用 `get_environment_info` 了解当前环境（Python、编译器、GPU 等）
+    3. 使用 `reset_fix_attempts('all')` 重置修复计数器
+    4. 从 `get_payload_summary` 的输出中获取 remote_folder
+
+    ### 第二步：写入代码
+    - 使用 `write_code_payload(remote_folder)` 一次性写入所有代码部分
+    - 用 `list_folder_files(remote_folder)` 确认文件已写入
+
+    ### 第三步：编译代码（含修复循环）
+    确定编译命令优先级：
+    1. `retrieve_context('build_command')` → 若非空则直接使用
+    2. setup_code 存在 → 直接调用 `compile_code(remote_folder)`，工具将自动：
+       a. 从当前 venv 动态检测 torch 版本（无需手动指定）
+       b. 若 pyproject.toml 不存在，自动生成（含正确 torch 版本）
+       c. 使用 venv pip + CPU wheel 索引执行 `pip install -e . --no-build-isolation`
+       也可先单独调用 `generate_pyproject_toml(remote_folder)` 检查生成结果
+    3. 否则 → `compile_code` 工具自动探测其他构建方式（cmake / make / g++ 等）
+
+    修复循环伪代码：
+    ```
+    while True:
+        result = compile_code(remote_folder, build_command)
+        if result["success"]: break
+        attempt = get_fix_attempt_count("compile")
+        if not attempt["can_retry"]:
+            → store_final_report 写入 compile_failed 报告并终止
+        increment_fix_attempt("compile")
+        分析 result["stderr"] / result["error_summary"]
+        → 定位错误文件（source_code / extension_code / setup_code）
+        → apply_code_fix 或 patch_code_file 修复
+    ```
+
+    ### 第四步：运行单元测试（含分析 + 修复循环）
+    确定测试命令优先级：
+    1. `retrieve_context('test_command')` → 若非空则直接使用
+    2. ut_code 存在 → `run_unit_tests(remote_folder)` 自动探测 test_*.py 并用 venv python 运行
+    3. 否则跳过 UT 阶段
+
+    完整流程伪代码：
+    ```
+    while True:
+        result = run_unit_tests(remote_folder, test_command)
+        if result["success"]: break
+
+        # 1. 先检查剩余修复次数
+        attempt = get_fix_attempt_count("ut")
+        if not attempt["can_retry"]:
+            → store_final_report 写入 ut_failed 报告并终止
+
+        increment_fix_attempt("ut")
+
+        # 2. 分析失败原因（必须调用，不要跳过）
+        analysis = analyze_test_failure(
+            test_output = result["failure_summary"],
+            source_filename = retrieve_context("source_filename"),
+            ut_filename = retrieve_context("ut_filename"),
+        )
+
+        # 3. 根据 fix_priority 决策
+        if analysis["fix_priority"] == "recompile":
+            → 重新执行 compile_code(remote_folder)（ImportError，内核未安装）
+            → 重置 compile 计数器：reset_fix_attempts("compile")
+            continue
+
+        if analysis["fix_priority"] == "source_code":
+            → 阅读 source_code 文件，修复 kernel 逻辑错误
+            → apply_code_fix 或 patch_code_file
+            → 若有 setup_code 需重新编译：compile_code(remote_folder)
+            continue
+
+        if analysis["fix_priority"] == "ut_code":
+            → 阅读 ut_code 文件，修复 UT 导入/期望值/逻辑
+            → apply_code_fix 写入修复后的 UT 文件
+            continue
+
+        if analysis["fix_priority"] == "investigate":
+            # test_assertion 或 ambiguous：kernel 返回值错 vs UT 期望值错
+            → 同时阅读 source_code 和 ut_code 内容
+            → 分析：kernel 实现是否符合其函数签名和注释的语义
+            → 若 kernel 逻辑有误 → 修复 source_code（优先）
+            → 若 kernel 逻辑正确但 UT 期望值/参数错误 → 修复 ut_code
+            continue
+    ```
+
+    **重要原则**：
+    - UT 代码可能自身存在错误（期望值写错、导入路径错等），Agent 不能假设 UT 一定正确
+    - 每次失败后必须调用 `analyze_test_failure`，其 `failures` 列表中每条记录的
+      `diagnosis` 字段是判断依据，但最终需结合代码内容做决策
+    - 若修复了 source_code 且存在 setup_code，必须重新执行 compile_code 再测试
+
+    ### 【扩展预留】框架级正确性验证（暂不实现）
+    > 本阶段 UT 仅验证 kernel 函数的独立正确性。
+    > 后续扩展方向（由外部流程驱动，本 Agent 无需执行）：
+    > 1. 将 kernel 注册到 sglang 框架（op registration）
+    > 2. 替换对应的 PyTorch 原生 op（torch.library / custom_op 机制）
+    > 3. 在完整 model forward pass 中验证输出一致性（与原生 op 的数值误差 < 阈值）
+    > 4. 多 batch / 多 sequence length 场景下的回归测试
+    > 当上述扩展启用时，此处插入对应的 sglang 验证步骤。
+
+    ### 第五步：性能 Benchmark
+    先检查是否有外部传入的 bench_command：
+    1. `retrieve_context('bench_command')` → 若非空则直接传给 `run_performance_benchmark`
+
+    若无 bench_command，执行以下流程：
+    ```
+    result = run_performance_benchmark(remote_folder)
+    if result["bench_not_found"]:
+        # 没有 bench 脚本 → Agent 需要生成一个
+        # a. 阅读 source_code 文件了解 kernel API（函数名、参数类型/形状）
+        # b. 参考 ut_code 了解如何构造输入
+        # c. 估算计算量和访存量（可选但推荐，用于 Roofline 分析）：
+        #    - num_flops: 每次调用的浮点运算数（如矩阵乘 M×N×K → 2MNK FLOPs）
+        #    - num_bytes: 所有输入+输出张量的 nbytes 之和
+        #    - elem_count: 输出张量的元素数量
+        # d. 调用 generate_bench_script:
+        generate_bench_script(
+            remote_folder = remote_folder,
+            bench_init_code = "<导入 kernel 并构造输入的代码（从 source_code 函数签名 + ut_code fixture 推断）>",
+            bench_call    = "<单次 kernel 调用表达式>",
+            warmup_runs   = 20,
+            bench_runs    = 200,
+            num_flops     = <估算值，不确定则省略>,
+            num_bytes     = <输入+输出 nbytes 之和，不确定则省略>,
+            elem_count    = <输出元素数，不确定则省略>,
+        )
+        # e. 重新运行
+        result = run_performance_benchmark(remote_folder)
+    ```
+
+    `result["metrics"]` 中可获得的指标（按优先级）：
+    | 指标 | 含义 | 需要参数 |
+    |------|------|---------|
+    | latency_ms / p99_latency_ms | 平均/P99 延迟 | 自动 |
+    | std_latency_ms / cv_pct | 稳定性（cv_pct > 10% 说明测量噪声大） | 自动 |
+    | calls_per_sec | 吞吐（每秒调用次数） | 自动 |
+    | gflops_per_sec | 计算吞吐 | num_flops |
+    | bandwidth_gb_s | 内存带宽 | num_bytes |
+    | arithmetic_intensity_flops_per_byte | 算术强度（Roofline 分析） | num_flops + num_bytes |
+    | elements_per_sec | 元素处理速率 | elem_count |
+    | peak_memory_delta_mb | 内存增量 | 自动（需 psutil）|
+    若 benchmark 运行失败，记录 bench_failed 但**不影响整体 status**（正确性优先）。
+
+    **关于为什么不在 UT 中测 performance**：
+    - UT 代码职责是正确性验证，混入计时会破坏职责单一性
+    - pytest 捕获 stdout，计时 print 无法稳定提取
+    - 无法控制 warmup，测量结果不准确
+    - 独立 bench 脚本（generate_bench_script 生成）有完整 warmup + p99 统计，指标更可信
+
+    ### 第六步：生成并存储最终报告
+    使用 `store_final_report` 存储以下格式的 JSON：
+    ```json
+    {
+      "status": "success",
+      "remote_folder": "/path/to/folder",
+      "payload_summary": {
+        "source_filename": "kernel.py",
+        "extension_filename": "extension.py",
+        "setup_filename": "setup.py",
+        "ut_filename": "test_kernel.py"
+      },
+      "compile": {
+        "success": true,
+        "command": "pip install -e . --no-build-isolation",
+        "fix_attempts": 0,
+        "output": "..."
+      },
+      "unit_tests": {
+        "success": true,
+        "command": "python -m pytest test_kernel.py -v --tb=short",
+        "fix_attempts": 0,
+        "passed": 5,
+        "failed": 0,
+        "output": "..."
+      },
+      "performance": {
+        "success": true,
+        "command": "python bench_kernel.py",
+        "metrics": {
+          "latency_ms": 1.23,
+          "median_latency_ms": 1.20,
+          "p99_latency_ms": 1.45,
+          "std_latency_ms": 0.05,
+          "cv_pct": 4.1,
+          "calls_per_sec": 813008,
+          "gflops_per_sec": 45.6,
+          "bandwidth_gb_s": 12.3,
+          "arithmetic_intensity_flops_per_byte": 3.7,
+          "elements_per_sec": 1048576000,
+          "peak_memory_delta_mb": 0.5
+        },
+        "raw_output": "..."
+      },
+      "conclusion": "编译成功（0次修复），UT全部通过（5/5），性能：latency=1.23ms，TFLOPS=45.6"
+    }
+    ```
+    若在某阶段失败超过阈值，status 设为 "compile_failed" / "ut_failed"，
+    并在对应阶段字段中包含 error 和 fix_history 字段。
+
+    ## 修复指南
+
+    ### 编译修复常见场景
+    - ImportError / ModuleNotFoundError → 在 setup_code 中添加缺少的依赖
+    - SyntaxError → 修复 source_code 或 extension_code 的语法
+    - CUDA 编译错误 → 检查 CUDA 版本兼容性，调整编译参数
+    - pybind11 / torch extension 签名错误 → 修复 extension_code 的绑定声明
+
+    ### UT 修复常见场景
+    - AssertionError → 修复 source_code 中的计算逻辑
+    - Shape/dtype 不匹配 → 修复 source_code 或 ut_code 的 tensor 操作
+    - 数值精度失败 → 调整 ut_code 的容差，或修复 source_code 的算法
+
+    ## 重要指引
+    - `write_code_payload` 一次写入所有部分，比逐个调用 `write_code_to_folder` 更高效
+    - 修复时优先检查 source_code，因为它是最核心的部分
+    - 使用 `read_file_content` 读取已写入的文件，确认内容正确
+    - 使用 `store_context` 在修复循环中保存修复历史
+
+  expected_output: |
+    JSON 格式的完整评测报告，包含：
+    - status: success / compile_failed / ut_failed / bench_failed
+    - remote_folder: 工作目录
+    - payload_summary: 各代码部分和文件名的概要
+    - compile: {success, command, fix_attempts, output}
+    - unit_tests: {success, command, fix_attempts, passed, failed, output}
+    - performance: {success, command, metrics{latency/throughput/TFLOPS...}, raw_output}
+    - conclusion: 总结，重点说明性能数据
+
+  agent: evaluate_code_agent

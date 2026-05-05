@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "evaluate_code"
+version = "0.1.0"
+description = "Remote Kernel Code Evaluation Agent powered by CrewAI"
+requires-python = ">=3.10"
+dependencies = [
+    "crewai>=0.80.0",
+    "openai>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
